@@ -49,10 +49,12 @@ type Proxy struct {
 
 	// adTag, when non-empty, enables the experimental middle-proxy
 	// (promoted channel) mode. middle holds the discovered
-	// middle-proxy addresses and secret; it is nil when adTag is
-	// empty and the direct path is used.
-	adTag  []byte
-	middle *middle.Discovery
+	// middle-proxy addresses and secret; middlePool multiplexes
+	// client streams over shared middle-proxy connections. Both are
+	// nil when adTag is empty and the direct path is used.
+	adTag      []byte
+	middle     *middle.Discovery
+	middlePool *middle.Pool
 }
 
 // DomainFrontingAddress returns a host:port pair for a fronting domain.
@@ -206,6 +208,10 @@ func (p *Proxy) Shutdown() {
 		p.middle.Wait()
 	}
 
+	if p.middlePool != nil {
+		p.middlePool.Close()
+	}
+
 	p.doppelGanger.Shutdown()
 
 	p.allowlist.Shutdown()
@@ -332,27 +338,28 @@ func (p *Proxy) doTelegramCall(ctx *streamContext) error {
 
 // doMiddleProxy serves one client connection through a Telegram
 // middle proxy with the configured adtag (experimental fork
-// feature). It dials a dedicated middle-proxy connection for this
-// client — unlike v1, it does not multiplex clients over a shared
-// connection — and pumps packets between the client and the middle
-// proxy until either side closes.
+// feature). The client rides one stream multiplexed over a shared
+// middle-proxy connection (up to 50 streams per connection, as in
+// mtg v1's hub), and packets are pumped between the client and
+// that stream until either side closes. Closing the stream only
+// detaches it; the shared connection stays up for the other
+// streams.
 func (p *Proxy) doMiddleProxy(ctx *streamContext) error {
-	middleConn, err := middle.Dial(ctx, p.network, p.middle, middle.DialOptions{
+	stream, err := p.middlePool.Get(ctx, middle.DialOptions{
 		DC:           ctx.dc,
-		ConnID:       middle.NewConnID(),
 		ClientIPPort: ipPortBytes(ctx.clientConn.RemoteAddr()),
 		OurIPPort:    ipPortBytes(ctx.clientConn.LocalAddr()),
 		AdTag:        p.adTag,
 	})
 	if err != nil {
-		return fmt.Errorf("cannot dial middle proxy: %w", err)
+		return fmt.Errorf("cannot get middle proxy stream: %w", err)
 	}
 
-	defer middleConn.Close() //nolint: errcheck
+	defer stream.Close() //nolint: errcheck
 
-	middleHost, _, err := net.SplitHostPort(middleConn.Address())
+	middleHost, _, err := net.SplitHostPort(stream.Address())
 	if err != nil {
-		return fmt.Errorf("cannot parse middle proxy address %s: %w", middleConn.Address(), err)
+		return fmt.Errorf("cannot parse middle proxy address %s: %w", stream.Address(), err)
 	}
 
 	p.eventStream.Send(ctx,
@@ -363,7 +370,7 @@ func (p *Proxy) doMiddleProxy(ctx *streamContext) error {
 
 	ctx.logger.Info("Connected to middle proxy")
 
-	return middle.Pump(ctx, ctx.clientConn, middleConn, p.logger.Named("middle"))
+	return middle.Pump(ctx, ctx.clientConn, stream, p.logger.Named("middle"))
 }
 
 // ipPortBytes encodes an address as the 20-byte IP:port blob used
@@ -508,6 +515,17 @@ func NewProxy(opts ProxyOpts) (*Proxy, error) {
 			updatersLogger.Named("middle-proxy"),
 		)
 		proxy.middle.Run(ctx)
+
+		// Multiplex client streams over shared middle-proxy
+		// connections (up to DefaultMaxStreamsPerConnection
+		// streams each), as in mtg v1's hub: one RPC handshake
+		// per 50 clients instead of one per client.
+		proxy.middlePool = middle.NewPool(
+			proxy.network,
+			proxy.middle,
+			logger.Named("middle-pool"),
+			middle.DefaultMaxStreamsPerConnection,
+		)
 
 		logger.Warning("adtag mode is enabled (experimental fork feature): clients will be served via Telegram middle proxies")
 	}

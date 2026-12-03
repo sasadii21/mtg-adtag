@@ -25,13 +25,18 @@ covered by unit tests and a fake-server end-to-end test, but it has
 
 ## Design decisions
 
-- **Per-connection middle dial, no multiplexing.** v1 multiplexed up
-  to 50 clients over one middle-proxy TCP connection (hub/). This
-  fork opens one dedicated middle-proxy connection per client. The
-  protocol allows it: the ConnID in every ProxyRequest is what tells
-  logical connections apart, nothing requires sharing one TCP
-  connection. Cost: one extra RPC handshake per client and more TCP
-  connections to Telegram. Multiplexing is the obvious follow-up.
+- **Multiplexing over shared middle connections.** Like v1's hub/,
+  up to 50 client streams share one middle-proxy TCP connection
+  (`mtglib/internal/middle/pool.go`, `DefaultMaxStreamsPerConnection
+  = 50`). A new client attaches to the least-loaded connection with
+  room; only when every connection is full is a new one dialed, so
+  ~450 concurrent clients need ~9 RPC handshakes and ~9 TCP
+  connections to Telegram instead of ~450 of each. Replies are
+  routed back to their stream by the ConnID every ProxyResponse
+  carries (ProxyAns, SimpleAck, CloseExt). One stream closing never
+  affects the others; if a shared connection dies, its streams fail
+  and new clients get a fresh one. Shared connections live at most
+  one hour (v1's TTL) and are dropped once empty.
 - **Packet vs stream.** v2's direct path is a byte-stream relay; the
   middle-proxy path is packet-based by nature (each client packet is
   wrapped in a ProxyRequest and replies are unwrapped). The two paths

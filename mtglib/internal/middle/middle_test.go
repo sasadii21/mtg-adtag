@@ -8,6 +8,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -544,12 +546,18 @@ var _ = require.NoError
 // fakeMiddleServer is a minimal in-test Telegram middle proxy: it
 // performs the nonce + handshake exchanges and then echoes every
 // ProxyRequest payload back as a ProxyAns. It exists to test Dial
-// and Pump end to end without a real Telegram server or adtag.
+// and Pump end to end without a real Telegram server or adtag. It
+// accepts any number of connections, so the pool tests can count
+// how many TCP connections N streams needed.
 type fakeMiddleServer struct {
 	t      *testing.T
 	secret []byte
 	ln     net.Listener
 	addr   string
+
+	mu       sync.Mutex
+	conns    map[net.Conn]struct{}
+	accepted atomic.Int32
 }
 
 func newFakeMiddleServer(t *testing.T, secret []byte) *fakeMiddleServer {
@@ -558,20 +566,55 @@ func newFakeMiddleServer(t *testing.T, secret []byte) *fakeMiddleServer {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	s := &fakeMiddleServer{t: t, secret: secret, ln: ln, addr: ln.Addr().String()}
+	s := &fakeMiddleServer{t: t, secret: secret, ln: ln, addr: ln.Addr().String(), conns: map[net.Conn]struct{}{}}
 
 	go s.serve()
 
 	return s
 }
 
-func (s *fakeMiddleServer) serve() {
-	conn, err := s.ln.Accept()
-	if err != nil {
-		return
-	}
+// acceptedCount returns how many TCP connections the server has
+// accepted so far.
+func (s *fakeMiddleServer) acceptedCount() int {
+	return int(s.accepted.Load())
+}
 
-	defer conn.Close()
+// closeConns closes every accepted connection, as if Telegram had
+// dropped them all at once.
+func (s *fakeMiddleServer) closeConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for conn := range s.conns {
+		conn.Close() //nolint: errcheck
+	}
+}
+
+func (s *fakeMiddleServer) serve() {
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			return
+		}
+
+		s.accepted.Add(1)
+
+		s.mu.Lock()
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+
+		go s.handleConn(conn)
+	}
+}
+
+func (s *fakeMiddleServer) handleConn(conn net.Conn) {
+	defer func() {
+		conn.Close() //nolint: errcheck
+
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
 
 	raw := essentials.WrapNetConn(conn)
 
@@ -737,6 +780,202 @@ func (s *MiddleTestSuite) TestPumpAgainstFakeMiddleProxy() {
 	s.Equal(payload, got)
 
 	// Shut the pump down and make sure it exits promptly.
+	clientSide.Close()
+
+	select {
+	case err := <-pumpErr:
+		s.Error(err) // the pump ends with an error once a side closes
+	case <-time.After(5 * time.Second):
+		s.Fail("pump did not exit after the client closed")
+	}
+}
+
+func (s *MiddleTestSuite) TestPoolMultiplexesStreams() {
+	secret := bytes.Repeat([]byte{0x66}, 128)
+	adTag := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+
+	server := newFakeMiddleServer(s.T(), secret)
+	defer server.ln.Close()
+
+	discovery := NewDiscovery(nil, nil)
+	discovery.SetForTest(secret, map[int][]string{2: {server.addr}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool := NewPool(testDialer{}, discovery, noopLogger{}, 2)
+	defer pool.Close()
+
+	opts := DialOptions{
+		DC:           2,
+		ClientIPPort: IPPort(net.ParseIP("203.0.113.10").To16(), 12345),
+		OurIPPort:    IPPort(net.ParseIP("198.51.100.20").To16(), 443),
+		AdTag:        adTag,
+	}
+
+	stream1, err := pool.Get(ctx, opts)
+	if !s.NoError(err) {
+		return
+	}
+
+	stream2, err := pool.Get(ctx, opts)
+	if !s.NoError(err) {
+		return
+	}
+
+	// Both streams share one TCP connection to the fake server.
+	s.Equal(1, server.acceptedCount())
+
+	// Distinct payloads route back to the right stream by ConnID.
+	payload1 := []byte{0x01, 0x02, 0x03, 0x04}
+	payload2 := []byte{0x05, 0x06, 0x07, 0x08}
+
+	s.NoError(stream1.WritePacket(payload1, false))
+	s.NoError(stream2.WritePacket(payload2, false))
+
+	resp1, err := stream1.ReadResponse()
+	if !s.NoError(err) {
+		return
+	}
+
+	s.Equal(payload1, resp1.Payload)
+
+	resp2, err := stream2.ReadResponse()
+	if !s.NoError(err) {
+		return
+	}
+
+	s.Equal(payload2, resp2.Payload)
+
+	// A third stream needs a second TCP connection (max 2 per conn).
+	stream3, err := pool.Get(ctx, opts)
+	if !s.NoError(err) {
+		return
+	}
+
+	defer stream3.Close()
+
+	s.Equal(2, server.acceptedCount())
+
+	// Closing one stream leaves the others working on the same
+	// shared connection.
+	s.NoError(stream1.Close())
+	s.NoError(stream2.WritePacket(payload2, false))
+
+	resp2, err = stream2.ReadResponse()
+	if !s.NoError(err) {
+		return
+	}
+
+	s.Equal(payload2, resp2.Payload)
+
+	s.NoError(stream2.Close())
+}
+
+func (s *MiddleTestSuite) TestPoolSharedConnFailure() {
+	secret := bytes.Repeat([]byte{0x66}, 128)
+	adTag := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+
+	server := newFakeMiddleServer(s.T(), secret)
+	defer server.ln.Close()
+
+	discovery := NewDiscovery(nil, nil)
+	discovery.SetForTest(secret, map[int][]string{2: {server.addr}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool := NewPool(testDialer{}, discovery, noopLogger{}, DefaultMaxStreamsPerConnection)
+	defer pool.Close()
+
+	opts := DialOptions{
+		DC:           2,
+		ClientIPPort: IPPort(net.ParseIP("203.0.113.10").To16(), 12345),
+		OurIPPort:    IPPort(net.ParseIP("198.51.100.20").To16(), 443),
+		AdTag:        adTag,
+	}
+
+	stream1, err := pool.Get(ctx, opts)
+	if !s.NoError(err) {
+		return
+	}
+
+	stream2, err := pool.Get(ctx, opts)
+	if !s.NoError(err) {
+		return
+	}
+
+	s.Equal(1, server.acceptedCount())
+
+	// Telegram drops the shared connection: every stream on it
+	// fails promptly instead of hanging.
+	server.closeConns()
+
+	_, err = stream1.ReadResponse()
+	s.ErrorIs(err, ErrStreamClosed)
+
+	_, err = stream2.ReadResponse()
+	s.ErrorIs(err, ErrStreamClosed)
+
+	// The next client gets a fresh connection.
+	stream3, err := pool.Get(ctx, opts)
+	if !s.NoError(err) {
+		return
+	}
+
+	defer stream3.Close()
+
+	s.Equal(2, server.acceptedCount())
+}
+
+func (s *MiddleTestSuite) TestPumpOverMultiplexedStream() {
+	secret := bytes.Repeat([]byte{0x66}, 128)
+	adTag := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+
+	server := newFakeMiddleServer(s.T(), secret)
+	defer server.ln.Close()
+
+	discovery := NewDiscovery(nil, nil)
+	discovery.SetForTest(secret, map[int][]string{2: {server.addr}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pool := NewPool(testDialer{}, discovery, noopLogger{}, DefaultMaxStreamsPerConnection)
+	defer pool.Close()
+
+	stream, err := pool.Get(ctx, DialOptions{
+		DC:           2,
+		ClientIPPort: IPPort(net.ParseIP("203.0.113.10").To16(), 12345),
+		OurIPPort:    IPPort(net.ParseIP("198.51.100.20").To16(), 443),
+		AdTag:        adTag,
+	})
+	if !s.NoError(err) {
+		return
+	}
+
+	clientSide, proxySide := net.Pipe()
+	defer clientSide.Close()
+	defer proxySide.Close()
+
+	pumpErr := make(chan error, 1)
+
+	go func() {
+		pumpErr <- Pump(ctx, essentials.WrapNetConn(proxySide), stream, noopLogger{})
+	}()
+
+	payload := []byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33}
+	s.NoError(WriteClientPacket(clientSide, payload, false))
+
+	got, _, err := ReadClientPacket(clientSide)
+	s.NoError(err)
+	s.Equal(payload, got)
+
+	// Shut the pump down and make sure it exits promptly; closing
+	// the stream only detaches it, the shared connection survives.
 	clientSide.Close()
 
 	select {

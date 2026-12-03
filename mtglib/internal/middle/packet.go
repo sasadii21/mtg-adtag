@@ -93,6 +93,20 @@ func WriteClientPacket(w io.Writer, packet []byte, simple bool) error {
 	return nil
 }
 
+// packetConn is one logical middle-proxy stream: either a
+// dedicated *Conn (one middle-proxy TCP connection per client) or
+// a *Stream (one of up to N streams multiplexed over a shared
+// middle-proxy connection). Both satisfy it, so Pump relays either
+// one unchanged. For a Stream, pings are answered by the shared
+// connection's reader and never reach ReadResponse, and Close only
+// detaches the stream instead of closing the TCP connection.
+type packetConn interface {
+	WritePacket(packet []byte, quick bool) error
+	ReadResponse() (*ProxyResponse, error)
+	WritePong(pingID uint64) error
+	Close() error
+}
+
 // Pump relays packets between a client connection and a middle-proxy
 // connection: client packets are wrapped in ProxyRequests upstream,
 // ProxyResponses are unwrapped and written back to the client
@@ -100,9 +114,11 @@ func WriteClientPacket(w io.Writer, packet []byte, simple bool) error {
 // closes both connections on exit.
 //
 // This is the v2 replacement for v1's proxy/middle.go
-// (middleConnection / middlePipe), without v1's hub multiplexing:
-// one Pump handles one client on one dedicated middle connection.
-func Pump(ctx context.Context, client essentials.Conn, middleConn *Conn, logger Logger) error {
+// (middleConnection / middlePipe). With a *Stream it relays one of
+// the streams multiplexed over a shared middle-proxy connection,
+// as v1's hub did; with a dedicated *Conn it relays the whole
+// connection.
+func Pump(ctx context.Context, client essentials.Conn, middleConn packetConn, logger Logger) error {
 	closeOnce := &sync.Once{}
 	closeBoth := func() {
 		closeOnce.Do(func() {
@@ -131,7 +147,7 @@ func Pump(ctx context.Context, client essentials.Conn, middleConn *Conn, logger 
 	return err
 }
 
-func pumpUpstream(ctx context.Context, client essentials.Conn, middleConn *Conn, logger Logger, closeBoth func()) error {
+func pumpUpstream(ctx context.Context, client essentials.Conn, middleConn packetConn, logger Logger, closeBoth func()) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -156,7 +172,7 @@ func pumpUpstream(ctx context.Context, client essentials.Conn, middleConn *Conn,
 	}
 }
 
-func pumpDownstream(ctx context.Context, client essentials.Conn, middleConn *Conn, logger Logger, closeBoth func()) error {
+func pumpDownstream(ctx context.Context, client essentials.Conn, middleConn packetConn, logger Logger, closeBoth func()) error {
 	for {
 		select {
 		case <-ctx.Done():

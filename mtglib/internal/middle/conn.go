@@ -206,6 +206,16 @@ func dialMiddle(ctx context.Context, dialer Dialer, addr string, secret []byte) 
 // WritePacket wraps one client packet in a ProxyRequest and sends
 // it. quick marks a quick-ack packet, as read from the client.
 func (c *Conn) WritePacket(packet []byte, quick bool) error {
+	return c.WriteStreamPacket(c.connID, c.clientIPPort, c.ourIPPort, c.adTag, packet, quick)
+}
+
+// WriteStreamPacket wraps one client packet in a ProxyRequest for
+// the given logical connection and sends it over this middle-proxy
+// connection. It is how multiplexed streams write: several streams
+// share one Conn, each with its own ConnID and addresses, and their
+// writes are serialized by the frame's write lock. WritePacket is
+// the dedicated-connection convenience wrapper around it.
+func (c *Conn) WriteStreamPacket(connID [8]byte, clientIPPort, ourIPPort, adTag, packet []byte, quick bool) error {
 	flags := BaseProxyRequestFlags()
 
 	if quick {
@@ -216,7 +226,7 @@ func (c *Conn) WritePacket(packet []byte, quick bool) error {
 		flags |= ProxyRequestFlagsEncrypted
 	}
 
-	return c.frame.Write(BuildProxyRequest(flags, c.connID, c.clientIPPort, c.ourIPPort, c.adTag, packet))
+	return c.frame.Write(BuildProxyRequest(flags, connID, clientIPPort, ourIPPort, adTag, packet))
 }
 
 // WritePong answers a ping from the middle proxy. A pong is a raw

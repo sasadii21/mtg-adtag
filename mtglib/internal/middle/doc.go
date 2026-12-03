@@ -26,15 +26,16 @@
 // Design differences from v1:
 //
 //   - v1 multiplexed up to 50 client connections over one middle-proxy
-//     TCP connection via its hub/ package. This port does NOT do that:
-//     it opens one dedicated middle-proxy connection per client
-//     connection. That is simpler, keeps the v2 byte-stream relay
-//     architecture untouched for the direct path, and is protocol-valid
-//     (the ConnID in every ProxyRequest is what lets the middle proxy
-//     tell logical connections apart; nothing in the protocol requires
-//     sharing one TCP connection). The cost is one extra RPC
-//     handshake per client and more TCP connections to Telegram.
-//     Multiplexing is the obvious follow-up if this proves useful.
+//     TCP connection via its hub/ package. This port does the same
+//     via middle.Pool: up to DefaultMaxStreamsPerConnection (50)
+//     client streams share one middle-proxy TCP connection, and
+//     ProxyResponses are routed back to their stream by the ConnID
+//     every response carries. That cuts the RPC handshakes and the
+//     TCP connections to Telegram roughly 50-fold under load — the
+//     main CPU cost of adtag mode — while keeping the v2 byte-stream
+//     relay architecture untouched for the direct path. One stream
+//     closing never affects the others; if the shared connection
+//     dies, its streams fail and new clients get a fresh one.
 //   - v1 supported abridged / intermediate / intermediate-secure
 //     client transports. v2 only ever negotiates the padded
 //     intermediate transport (connection type 0xdddddddd) over
